@@ -1339,6 +1339,50 @@ def _caption_periods(table_node, columns, statement_type: 'StatementType') -> Di
             if (_COLUMN_YEAR.match(column.strip())['group'] or '') not in repeated}
 
 
+_PLACEHOLDER_COLUMN = re.compile(r'^Col_\d+$')
+_UNIT_ONLY_CELLS = frozenset({'%', '$', ')'})
+
+
+def _is_placeholder_columns(columns) -> bool:
+    """True when every column is an unnamed ``Col_N`` placeholder."""
+    return len(columns) > 0 and all(_PLACEHOLDER_COLUMN.match(str(column).strip())
+                                    for column in columns)
+
+
+def _unit_only_column(column) -> bool:
+    """True when a column holds nothing but a unit marker such as ``%``."""
+    values = {str(value).strip() for value in column
+              if str(value).strip() not in ('', 'nan', 'None')}
+    return bool(values) and values <= _UNIT_ONLY_CELLS
+
+
+def _continuation_columns(previous: Optional['FinancialTable'], df: pd.DataFrame,
+                          title: str):
+    """Column names a headerless table takes over from the table it continues (GH #2331).
+
+    An earnings release can break one statement across several blocks, one per page. Only the
+    first block carries the header row, so the others came out as ``Col_0``... and their
+    amounts were typed from the row label alone. A table with no title of its own and only
+    placeholder columns takes the previous table's columns, after dropping trailing columns
+    that hold nothing but a unit marker (the ``%`` that sits in a cell of its own).
+    """
+    if previous is None or title:
+        return None
+    if not _is_placeholder_columns(df.columns):
+        return None
+    target = list(previous.dataframe.columns)
+    if not target or _is_placeholder_columns(target):
+        return None
+    columns = list(df.columns)
+    dropped = []
+    while len(columns) > len(target) and _unit_only_column(df[columns[-1]]):
+        dropped.append(columns[-1])
+        columns = columns[:-1]
+    if len(columns) != len(target):
+        return None
+    return dropped, target
+
+
 class _EarningsTableProcessor(TableProcessor):
     """Keep HTML footnote evidence until numeric earnings cells are extracted.
 
@@ -2397,6 +2441,14 @@ class EarningsRelease:
             statement_type = _classify_statement(table_node, df)
             scale = _detect_table_scale(table_node, df, doc_scale, self._declared_scales, row_types)
             title = _extract_title(table_node)
+            inherited = _continuation_columns(tables[-1] if tables else None, df, title)
+            if inherited is not None:
+                dropped, names = inherited
+                if dropped:
+                    attrs = dict(df.attrs)
+                    df = df.drop(columns=dropped)
+                    df.attrs.update(attrs)
+                df.columns = names
             context, _ = _table_context(table_node, title)
             currency = _table_currency(table_node, context)
             share_scale = _declared_share_scale(table_node, context)
